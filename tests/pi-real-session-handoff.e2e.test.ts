@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
-import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
-import { accessSync, constants, realpathSync } from "node:fs";
+import {
+  type ChildProcessWithoutNullStreams,
+  spawn,
+  spawnSync,
+} from "node:child_process";
+import {
+  accessSync,
+  constants,
+  existsSync,
+  readFileSync,
+  realpathSync,
+} from "node:fs";
 import {
   mkdir,
   mkdtemp,
@@ -12,7 +22,7 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -27,6 +37,7 @@ interface PiRpcClientOptions {
   args: string[];
   cwd: string;
   env: NodeJS.ProcessEnv;
+  version?: string;
 }
 
 interface RpcCommand {
@@ -52,6 +63,7 @@ interface RpcEvent {
 }
 
 interface PendingRpc {
+  commandType: string;
   resolve: (value: unknown) => void;
   reject: (reason?: unknown) => void;
   timer: NodeJS.Timeout;
@@ -106,9 +118,12 @@ class PiRpcClient {
   stdoutBuffer: string;
   nextId: number;
   spawnError: Error | undefined;
+  exitCode: number | null | undefined;
+  exitSignal: NodeJS.Signals | null | undefined;
   process: ChildProcessWithoutNullStreams | undefined;
+  version: string | undefined;
 
-  constructor({ command, args, cwd, env }: PiRpcClientOptions) {
+  constructor({ command, args, cwd, env, version }: PiRpcClientOptions) {
     this.command = command;
     this.args = args;
     this.cwd = cwd;
@@ -120,9 +135,12 @@ class PiRpcClient {
     this.stdoutBuffer = "";
     this.nextId = 0;
     this.spawnError = undefined;
+    this.exitCode = undefined;
+    this.exitSignal = undefined;
+    this.version = version;
   }
 
-  async start(): Promise<void> {
+  async start(): Promise<PiStateSnapshot> {
     this.process = spawn(this.command, this.args, {
       cwd: this.cwd,
       env: this.env,
@@ -137,26 +155,26 @@ class PiRpcClient {
     });
     this.process.once("error", (error: Error) => {
       this.spawnError = error;
+      this.rejectPending(error);
+    });
+    this.process.once("exit", (code, signal) => {
+      this.exitCode = code;
+      this.exitSignal = signal;
+      this.rejectPending(
+        new Error(
+          `Pi RPC process exited before responding (code ${String(code)}, signal ${String(signal)}).`,
+        ),
+      );
     });
 
-    await new Promise<void>((resolve) => setTimeout(resolve, 500));
-    if (this.spawnError) {
+    try {
+      return await this.getState(5_000);
+    } catch (error) {
       throw new Error(
-        [
-          `failed to spawn Pi RPC process: ${this.spawnError.message}`,
-          `command: ${this.command}`,
-          `args: ${JSON.stringify(this.args)}`,
-        ].join("\n"),
-      );
-    }
-    if (this.process.exitCode !== null) {
-      throw new Error(
-        [
-          `pi exited during startup with code ${this.process.exitCode}.`,
-          `stderr:\n${this.stderr}`,
-          `stdout:\n${this.rawStdout}`,
-          `events:\n${JSON.stringify(this.events, null, 2)}`,
-        ].join("\n\n"),
+        this.formatDiagnostics(
+          "Pi RPC startup preflight failed before RalphWorks workflow assertions.",
+          error,
+        ),
       );
     }
   }
@@ -178,6 +196,14 @@ class PiRpcClient {
         resolve();
       });
     });
+  }
+
+  rejectPending(error: Error): void {
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(error);
+    }
+    this.pending.clear();
   }
 
   handleStdout(chunk: string): void {
@@ -229,7 +255,19 @@ class PiRpcClient {
 
   send<T = unknown>(command: RpcCommand, timeoutMs = 30_000): Promise<T> {
     if (!this.process?.stdin || this.process.exitCode !== null) {
-      throw new Error(`pi RPC process is not running.\n${this.stderr}`);
+      throw new Error(
+        this.formatDiagnostics(
+          `Pi RPC process is not running for RPC ${command.type}.`,
+        ),
+      );
+    }
+    if (this.spawnError) {
+      throw new Error(
+        this.formatDiagnostics(
+          `Pi RPC process failed before RPC ${command.type}.`,
+          this.spawnError,
+        ),
+      );
     }
 
     const child = this.process;
@@ -240,22 +278,66 @@ class PiRpcClient {
         this.pending.delete(id);
         reject(
           new Error(
-            `Timed out waiting for RPC ${command.type} response.\n${this.stderr}`,
+            this.formatDiagnostics(
+              `Timed out waiting for RPC ${command.type} response.`,
+            ),
           ),
         );
       }, timeoutMs);
 
       this.pending.set(id, {
+        commandType: command.type,
         resolve: resolve as (value: unknown) => void,
         reject,
         timer,
       });
-      child.stdin.write(`${JSON.stringify(message)}\n`);
+      try {
+        child.stdin.write(`${JSON.stringify(message)}\n`);
+      } catch (error) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(
+          new Error(
+            this.formatDiagnostics(
+              `Failed to write RPC ${command.type} request to Pi.`,
+              error,
+            ),
+          ),
+        );
+      }
     });
   }
 
-  getState(): Promise<PiStateSnapshot> {
-    return this.send<PiStateSnapshot>({ type: "get_state" });
+  getState(timeoutMs?: number): Promise<PiStateSnapshot> {
+    return this.send<PiStateSnapshot>({ type: "get_state" }, timeoutMs);
+  }
+
+  formatDiagnostics(message: string, cause?: unknown): string {
+    const pendingCommands = [...this.pending.values()].map(
+      (pending) => pending.commandType,
+    );
+    const exitStatus =
+      this.exitCode === undefined && this.exitSignal === undefined
+        ? "running or not yet reported"
+        : `code ${String(this.exitCode)}, signal ${String(this.exitSignal)}`;
+
+    return [
+      message,
+      cause ? `cause: ${shortErrorMessage(cause)}` : undefined,
+      `command: ${this.command}`,
+      `args: ${JSON.stringify(this.args)}`,
+      this.version ? `pi version: ${this.version}` : undefined,
+      `cwd: ${this.cwd}`,
+      `exit: ${exitStatus}`,
+      pendingCommands.length
+        ? `pending RPC commands: ${pendingCommands.join(", ")}`
+        : undefined,
+      `stderr:\n${this.stderr || "(empty)"}`,
+      `stdout:\n${this.rawStdout || "(empty)"}`,
+      `recent events:\n${JSON.stringify(summarizeEvents(this.events), null, 2)}`,
+    ]
+      .filter((line) => line !== undefined)
+      .join("\n\n");
   }
 }
 
@@ -389,7 +471,7 @@ function pathIsExecutable(candidate: string): boolean {
 function resolveCommandPath(command: string): string {
   if (path.isAbsolute(command) || command.includes(path.sep)) {
     assert.ok(pathIsExecutable(command), `${command} is not executable`);
-    return realpathSync(command);
+    return command;
   }
 
   const matches = (process.env.PATH ?? "")
@@ -398,36 +480,130 @@ function resolveCommandPath(command: string): string {
     .map((directory) => path.join(directory, command))
     .filter(pathIsExecutable);
   assert.ok(matches.length > 0, `Unable to locate ${command} on PATH`);
-  return realpathSync(matches[0]);
+  return matches[0];
 }
 
-async function writePiMainBootstrap(
-  tempDir: string,
-  cliPath: string,
-): Promise<string> {
-  const packageRoot = path.resolve(path.dirname(cliPath), "..");
-  const bootstrapPath = path.join(tempDir, "run-pi-main.mjs");
-  const mainUrl = pathToFileURL(path.join(packageRoot, "dist", "main.js"));
-  const dispatcherUrl = pathToFileURL(
-    path.join(packageRoot, "dist", "core", "http-dispatcher.js"),
-  );
+function shortErrorMessage(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.split("\n\ncommand:")[0] ?? message;
+}
 
-  await writeFile(
-    bootstrapPath,
-    [
-      `import { configureHttpDispatcher } from ${JSON.stringify(dispatcherUrl.href)};`,
-      `import { main } from ${JSON.stringify(mainUrl.href)};`,
-      'process.title = "pi";',
-      'process.env.PI_CODING_AGENT = "true";',
-      "process.emitWarning = () => {};",
-      "configureHttpDispatcher();",
-      "await main(process.argv.slice(2));",
-      "",
-    ].join("\n"),
-    "utf8",
-  );
+function readPackageVersionNearCommand(command: string): string | undefined {
+  try {
+    let directory = path.dirname(realpathSync(command));
+    for (let depth = 0; depth < 6; depth += 1) {
+      const packageJsonPath = path.join(directory, "package.json");
+      if (existsSync(packageJsonPath)) {
+        const parsed = JSON.parse(
+          readFileSync(packageJsonPath, "utf8"),
+        ) as Record<string, unknown>;
+        if (typeof parsed.version === "string" && parsed.version) {
+          return `${parsed.version} (package metadata)`;
+        }
+      }
+      const parent = path.dirname(directory);
+      if (parent === directory) {
+        return undefined;
+      }
+      directory = parent;
+    }
+  } catch {
+    return undefined;
+  }
 
-  return bootstrapPath;
+  return undefined;
+}
+
+function readCommandVersion(command: string, env: NodeJS.ProcessEnv): string {
+  const errors: string[] = [];
+
+  for (const candidateEnv of [env, process.env]) {
+    const result = spawnSync(command, ["--version"], {
+      encoding: "utf8",
+      env: candidateEnv,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const output = `${result.stdout ?? ""}${result.stderr ?? ""}`.trim();
+    if (result.error) {
+      errors.push(result.error.message);
+    } else if (output) {
+      return output;
+    } else {
+      errors.push(`empty output with exit code ${String(result.status)}`);
+    }
+  }
+
+  const packageVersion = readPackageVersionNearCommand(command);
+  if (packageVersion) {
+    return packageVersion;
+  }
+
+  return `unavailable: ${errors.join("; ")}`;
+}
+
+function buildPiRpcArgs(sessionDir: string): string[] {
+  return [
+    "--mode",
+    "rpc",
+    "--offline",
+    "--no-extensions",
+    "--no-skills",
+    "--no-prompt-templates",
+    "--no-themes",
+    "--no-context-files",
+    "--session-dir",
+    sessionDir,
+    "--extension",
+    path.join(__dirname, "fixtures", "scripted-pi-provider.ts"),
+    "--extension",
+    path.join(REPO_ROOT, "index.ts"),
+    "--model",
+    "ralph-e2e/scripted",
+  ];
+}
+
+function createPiE2eEnvironment({
+  tempDir,
+  agentDir,
+  sessionDir,
+  providerLog,
+  scenario,
+}: {
+  tempDir: string;
+  agentDir: string;
+  sessionDir: string;
+  providerLog: string;
+  scenario?: string;
+}): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    HOME: tempDir,
+    PI_CODING_AGENT_DIR: agentDir,
+    PI_CODING_AGENT_SESSION_DIR: sessionDir,
+    PI_OFFLINE: "1",
+    PI_TELEMETRY: "0",
+    RALPH_E2E_PROVIDER_LOG: providerLog,
+    ...(scenario ? { RALPH_E2E_SCENARIO: scenario } : {}),
+  };
+}
+
+function createPiRpcClient({
+  workspaceDir,
+  sessionDir,
+  env,
+}: {
+  workspaceDir: string;
+  sessionDir: string;
+  env: NodeJS.ProcessEnv;
+}): PiRpcClient {
+  const command = resolveCommandPath(process.env.RALPH_WORKS_PI_BIN ?? "pi");
+  return new PiRpcClient({
+    command,
+    args: buildPiRpcArgs(sessionDir),
+    cwd: workspaceDir,
+    env,
+    version: readCommandVersion(command, env),
+  });
 }
 
 test("real Pi creates a replacement session for marker-driven phase handoff", {
@@ -438,55 +614,24 @@ test("real Pi creates a replacement session for marker-driven phase handoff", {
   const agentDir = path.join(tempDir, "agent");
   const sessionDir = path.join(tempDir, "sessions");
   const providerLog = path.join(tempDir, "provider-log.jsonl");
-  const piBin = process.env.RALPH_WORKS_PI_BIN ?? "pi";
-  const env = {
-    ...process.env,
-    PI_CODING_AGENT_DIR: agentDir,
-    PI_CODING_AGENT_SESSION_DIR: sessionDir,
-    PI_OFFLINE: "1",
-    PI_TELEMETRY: "0",
-    RALPH_E2E_PROVIDER_LOG: providerLog,
-  };
-  const client = new PiRpcClient({
-    command: process.execPath,
-    args: [],
-    cwd: workspaceDir,
-    env,
-  });
+  let client: PiRpcClient | undefined;
 
   try {
     await mkdir(workspaceDir, { recursive: true });
     await mkdir(sessionDir, { recursive: true });
     await mkdir(agentDir, { recursive: true });
-    const bootstrapPath = await writePiMainBootstrap(
+    const env = createPiE2eEnvironment({
       tempDir,
-      resolveCommandPath(piBin),
-    );
-    client.args = [
-      bootstrapPath,
-      "--mode",
-      "rpc",
-      "--offline",
-      "--no-extensions",
-      "--no-skills",
-      "--no-prompt-templates",
-      "--no-themes",
-      "--no-context-files",
-      "--session-dir",
+      agentDir,
       sessionDir,
-      "--extension",
-      path.join(__dirname, "fixtures", "scripted-pi-provider.ts"),
-      "--extension",
-      path.join(REPO_ROOT, "index.ts"),
-      "--model",
-      "ralph-e2e/scripted",
-    ];
-    await client.start();
-
-    const initialState = await client.getState();
+      providerLog,
+    });
+    const activeClient = createPiRpcClient({ workspaceDir, sessionDir, env });
+    client = activeClient;
+    const initialState = await activeClient.start();
     assert.ok(initialState.sessionFile, "expected initial Pi session file");
 
-    await client.send({
+    await activeClient.send({
       type: "prompt",
       message: "/ralph-works start hello-world Build a hello world example.",
     });
@@ -494,7 +639,7 @@ test("real Pi creates a replacement session for marker-driven phase handoff", {
     const observation = await waitForObservation(async () => {
       const [providerCalls, currentState] = await Promise.all([
         readProviderLog(providerLog),
-        client.getState(),
+        activeClient.getState(),
       ]);
       const sawHandoffAsModelPrompt = providerCalls.some(
         (entry) => entry.sawHandoffCommand,
@@ -521,9 +666,9 @@ test("real Pi creates a replacement session for marker-driven phase handoff", {
       undefined,
       [
         "Timed out waiting for a real Pi session handoff.",
-        `stderr:\n${client.stderr}`,
+        `stderr:\n${activeClient.stderr}`,
         `provider calls:\n${JSON.stringify(observation.providerCalls ?? [], null, 2)}`,
-        `recent events:\n${JSON.stringify(summarizeEvents(client.events), null, 2)}`,
+        `recent events:\n${JSON.stringify(summarizeEvents(activeClient.events), null, 2)}`,
       ].join("\n\n"),
     );
     assert.equal(
@@ -558,7 +703,7 @@ test("real Pi creates a replacement session for marker-driven phase handoff", {
       "replacement session should record the source session as parentSession",
     );
   } finally {
-    await client.stop();
+    await client?.stop();
     await rm(tempDir, { recursive: true, force: true });
   }
 });
@@ -571,22 +716,7 @@ test("real Pi creates a replacement session after a TDD task marker", {
   const agentDir = path.join(tempDir, "agent");
   const sessionDir = path.join(tempDir, "sessions");
   const providerLog = path.join(tempDir, "provider-log.jsonl");
-  const piBin = process.env.RALPH_WORKS_PI_BIN ?? "pi";
-  const env = {
-    ...process.env,
-    PI_CODING_AGENT_DIR: agentDir,
-    PI_CODING_AGENT_SESSION_DIR: sessionDir,
-    PI_OFFLINE: "1",
-    PI_TELEMETRY: "0",
-    RALPH_E2E_PROVIDER_LOG: providerLog,
-    RALPH_E2E_SCENARIO: "tdd-handoff",
-  };
-  const client = new PiRpcClient({
-    command: process.execPath,
-    args: [],
-    cwd: workspaceDir,
-    env,
-  });
+  let client: PiRpcClient | undefined;
 
   try {
     await mkdir(path.join(workspaceDir, "docs"), { recursive: true });
@@ -601,32 +731,18 @@ test("real Pi creates a replacement session after a TDD task marker", {
       ].join("\n"),
       "utf8",
     );
-    const bootstrapPath = await writePiMainBootstrap(
+    const env = createPiE2eEnvironment({
       tempDir,
-      resolveCommandPath(piBin),
-    );
-    client.args = [
-      bootstrapPath,
-      "--mode",
-      "rpc",
-      "--offline",
-      "--no-extensions",
-      "--no-skills",
-      "--no-prompt-templates",
-      "--no-themes",
-      "--no-context-files",
-      "--session-dir",
+      agentDir,
       sessionDir,
-      "--extension",
-      path.join(__dirname, "fixtures", "scripted-pi-provider.ts"),
-      "--extension",
-      path.join(REPO_ROOT, "index.ts"),
-      "--model",
-      "ralph-e2e/scripted",
-    ];
-    await client.start();
+      providerLog,
+      scenario: "tdd-handoff",
+    });
+    const activeClient = createPiRpcClient({ workspaceDir, sessionDir, env });
+    client = activeClient;
+    await activeClient.start();
 
-    await client.send({
+    await activeClient.send({
       type: "prompt",
       message: "/ralph-works start hello-world Build a hello world example.",
     });
@@ -634,9 +750,9 @@ test("real Pi creates a replacement session after a TDD task marker", {
     const approvalObservation = await waitForObservation(async () => {
       const [providerCalls, currentState] = await Promise.all([
         readProviderLog(providerLog),
-        client.getState(),
+        activeClient.getState(),
       ]);
-      const sawWaitingForApproval = client.events.some(
+      const sawWaitingForApproval = activeClient.events.some(
         (event) =>
           event.type === "extension_ui_request" &&
           event.method === "setWidget" &&
@@ -656,14 +772,14 @@ test("real Pi creates a replacement session after a TDD task marker", {
       undefined,
       [
         "Timed out waiting for harden approval before TDD handoff.",
-        `stderr:\n${client.stderr}`,
+        `stderr:\n${activeClient.stderr}`,
         `provider calls:\n${JSON.stringify(approvalObservation.providerCalls ?? [], null, 2)}`,
-        `recent events:\n${JSON.stringify(summarizeEvents(client.events), null, 2)}`,
+        `recent events:\n${JSON.stringify(summarizeEvents(activeClient.events), null, 2)}`,
       ].join("\n\n"),
     );
 
     const approvalSessionFile = approvalObservation.currentState.sessionFile;
-    await client.send({
+    await activeClient.send({
       type: "prompt",
       message: "/ralph-works approve",
     });
@@ -672,7 +788,7 @@ test("real Pi creates a replacement session after a TDD task marker", {
       async () => {
         const [providerCalls, currentState] = await Promise.all([
           readProviderLog(providerLog),
-          client.getState(),
+          activeClient.getState(),
         ]);
         const matchedState = await findRalphWorksState(
           sessionDir,
@@ -704,9 +820,9 @@ test("real Pi creates a replacement session after a TDD task marker", {
       undefined,
       [
         "Timed out waiting for TDD task handoff into a fresh session.",
-        `stderr:\n${client.stderr}`,
+        `stderr:\n${activeClient.stderr}`,
         `provider calls:\n${JSON.stringify(tddObservation.providerCalls ?? [], null, 2)}`,
-        `recent events:\n${JSON.stringify(summarizeEvents(client.events), null, 2)}`,
+        `recent events:\n${JSON.stringify(summarizeEvents(activeClient.events), null, 2)}`,
       ].join("\n\n"),
     );
     assert.equal(
@@ -738,7 +854,7 @@ test("real Pi creates a replacement session after a TDD task marker", {
       `expected several replacement Pi sessions through TDD, found ${sessionFiles.length}`,
     );
   } finally {
-    await client.stop();
+    await client?.stop();
     await rm(tempDir, { recursive: true, force: true });
   }
 });

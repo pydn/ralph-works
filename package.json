@@ -14,7 +14,7 @@
     "format:check": "biome format .",
     "lint": "biome lint .",
     "test": "npm run typecheck && node --test tests/*.test.ts tests/*.e2e.test.ts",
-    "test:e2e:pi": "RALPH_WORKS_PI_E2E=1 node --test tests/pi-real-session-handoff.e2e.test.ts",
+    "test:e2e:pi": "RALPH_WORKS_PI_E2E=1 node tests/pi-real-session-handoff.e2e.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "pi": {
