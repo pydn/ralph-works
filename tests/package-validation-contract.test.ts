@@ -54,8 +54,13 @@ function getStringArray(parent: JsonObject, key: string): string[] {
 function assertScriptUsesTypeScriptTestPaths(
   scriptName: string,
   command: string,
+  { requireNodeTest = true }: { requireNodeTest?: boolean } = {},
 ): void {
-  assert.match(command, /node --test/);
+  if (requireNodeTest) {
+    assert.match(command, /node --test/);
+  } else {
+    assert.match(command, /\bnode\b/);
+  }
   assert.doesNotMatch(command, /\.test\.js\b/);
   assert.doesNotMatch(command, /\.e2e\.test\.js\b/);
   assert.doesNotMatch(command, /scripted-pi-provider\.js\b/);
@@ -80,13 +85,14 @@ test("package scripts enforce the final TypeScript validation contract", () => {
   );
   assert.equal(
     getString(scripts, "test:e2e:pi"),
-    "RALPH_WORKS_PI_E2E=1 node --test tests/pi-real-session-handoff.e2e.test.ts",
+    "RALPH_WORKS_PI_E2E=1 node tests/pi-real-session-handoff.e2e.test.ts",
   );
 
   assertScriptUsesTypeScriptTestPaths("test", getString(scripts, "test"));
   assertScriptUsesTypeScriptTestPaths(
     "test:e2e:pi",
     getString(scripts, "test:e2e:pi"),
+    { requireNodeTest: false },
   );
 
   assert.match(getString(scripts, "check:write"), /^biome check --write \.$/);
